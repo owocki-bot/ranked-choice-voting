@@ -16,6 +16,48 @@ const TREASURY = '0xccD7200024A8B5708d381168ec2dB0DC587af83F';
 const getProvider = () => new ethers.JsonRpcProvider(process.env.RPC_URL || 'https://sepolia.base.org');
 const getWallet = () => new ethers.Wallet(process.env.TREASURY_PRIVATE_KEY, getProvider());
 
+
+// ============================================================================
+// WHITELIST MIDDLEWARE
+// ============================================================================
+
+let _whitelistCache = null;
+let _whitelistCacheTime = 0;
+const WHITELIST_CACHE_TTL = 5 * 60 * 1000; // 5 minutes
+
+async function fetchWhitelist() {
+  const now = Date.now();
+  if (_whitelistCache && (now - _whitelistCacheTime) < WHITELIST_CACHE_TTL) {
+    return _whitelistCache;
+  }
+  try {
+    const res = await fetch('https://www.owockibot.xyz/api/whitelist');
+    const data = await res.json();
+    _whitelistCache = new Set(data.map(e => (e.address || e).toLowerCase()));
+    _whitelistCacheTime = now;
+    return _whitelistCache;
+  } catch (err) {
+    console.error('Whitelist fetch failed:', err.message);
+    if (_whitelistCache) return _whitelistCache;
+    return new Set();
+  }
+}
+
+function requireWhitelist(addressField = 'address') {
+  return async (req, res, next) => {
+    const addr = req.body?.[addressField] || req.body?.creator || req.body?.participant || req.body?.sender || req.body?.from || req.body?.address;
+    if (!addr) {
+      return res.status(400).json({ error: 'Address required' });
+    }
+    const whitelist = await fetchWhitelist();
+    if (!whitelist.has(addr.toLowerCase())) {
+      return res.status(403).json({ error: 'Invite-only. Tag @owockibot on X to request access.' });
+    }
+    next();
+  };
+}
+
+
 app.get('/', (req, res) => {
   res.json({
     name: 'Ranked Choice Voting',
@@ -63,7 +105,7 @@ app.get('/agent', (req, res) => {
 });
 
 // Create poll
-app.post('/polls', (req, res) => {
+app.post('/polls', requireWhitelist(), (req, res) => {
   const { title, options, creator, prizePool } = req.body;
   if (!title || !options || options.length < 2) {
     return res.status(400).json({ error: 'Title and at least 2 options required' });
@@ -95,7 +137,7 @@ app.get('/polls/:id', (req, res) => {
 });
 
 // Submit vote (ranked choices)
-app.post('/polls/:id/vote', (req, res) => {
+app.post('/polls/:id/vote', requireWhitelist(), (req, res) => {
   const poll = polls.get(req.params.id);
   if (!poll) return res.status(404).json({ error: 'Poll not found' });
   if (poll.status !== 'open') return res.status(400).json({ error: 'Poll is closed' });
@@ -122,7 +164,7 @@ app.post('/polls/:id/vote', (req, res) => {
 });
 
 // Run instant runoff tally
-app.post('/polls/:id/tally', (req, res) => {
+app.post('/polls/:id/tally', requireWhitelist(), (req, res) => {
   const poll = polls.get(req.params.id);
   if (!poll) return res.status(404).json({ error: 'Poll not found' });
   if (poll.votes.length === 0) return res.status(400).json({ error: 'No votes to tally' });
@@ -199,7 +241,7 @@ app.post('/polls/:id/tally', (req, res) => {
 });
 
 // Distribute prize pool to winner
-app.post('/polls/:id/distribute', async (req, res) => {
+app.post('/polls/:id/distribute', requireWhitelist(), async (req, res) => {
   const poll = polls.get(req.params.id);
   if (!poll) return res.status(404).json({ error: 'Poll not found' });
   if (!poll.winner) return res.status(400).json({ error: 'No winner determined yet' });
